@@ -7,8 +7,12 @@ from typing import Any, Union
 from ..models import (
     BodyMeasurement,
     DailyActivity,
+    DailyHealthMetric,
+    DeviceInfo,
     HeartRateSample,
     SleepSession,
+    SpO2Sample,
+    StressSample,
     Workout,
 )
 
@@ -84,3 +88,38 @@ class DataAdapter(ABC):
     def get_available_data_types(self) -> list[str]:
         """Get list of available data types."""
         pass
+
+    async def iter_spo2(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> AsyncIterator[SpO2Sample]:
+        """Iterate over SpO2 measurements (optional capability)."""
+        if False:
+            yield
+
+    async def iter_stress(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> AsyncIterator[StressSample]:
+        """Iterate over stress measurements (optional capability)."""
+        if False:
+            yield
+
+    async def iter_daily_metrics(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> AsyncIterator[DailyHealthMetric]:
+        """Iterate over normalized daily wellness metrics (optional capability)."""
+        if False:
+            yield
+
+    async def get_devices(self) -> list[DeviceInfo]:
+        """Return bound wearable devices when supported by the adapter."""
+        return []
+
+    async def get_picked_summary(self) -> dict[str, Any]:
+        """Return cloud-computed health highlights when supported by the adapter."""
+        return {}

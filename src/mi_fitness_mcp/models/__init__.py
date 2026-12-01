@@ -44,14 +44,30 @@ class SleepSession(BaseEntity):
     """Sleep session data."""
 
     sleep_id: str = Field(description="Unique sleep session ID")
+    local_date: str | None = Field(None, description="Local wake date in YYYY-MM-DD format")
     start_at: datetime = Field(description="Sleep start time")
     end_at: datetime = Field(description="Sleep end time")
+    go_bed_at: datetime | None = Field(None, description="Time went to bed")
+    leave_bed_at: datetime | None = Field(None, description="Time left bed")
     duration_minutes: int = Field(ge=0, description="Total duration")
     time_asleep_minutes: int = Field(ge=0, description="Actual sleep time")
     time_awake_minutes: int = Field(ge=0, description="Time awake during sleep")
     sleep_score: int | None = Field(None, ge=0, le=100, description="Sleep quality score")
+    sleep_efficiency: int | None = Field(None, ge=0, le=100, description="Sleep efficiency (%)")
+    avg_hr: int | None = Field(None, ge=0, description="Average sleeping heart rate (BPM)")
+    min_hr: int | None = Field(None, ge=0, description="Minimum sleeping heart rate (BPM)")
+    max_hr: int | None = Field(None, ge=0, description="Maximum sleeping heart rate (BPM)")
+    avg_spo2: int | None = Field(None, ge=0, le=100, description="Average sleeping SpO2 (%)")
+    min_spo2: int | None = Field(None, ge=0, le=100, description="Minimum sleeping SpO2 (%)")
+    max_spo2: int | None = Field(None, ge=0, le=100, description="Maximum sleeping SpO2 (%)")
+    avg_breath_rate: int | None = Field(
+        None, ge=0, description="Average respiratory rate during sleep"
+    )
     is_nap: bool = Field(default=False, description="Whether this is a nap")
     stages: list[SleepStage] = Field(default_factory=list, description="Sleep stages breakdown")
+    segments: list[dict[str, Any]] = Field(
+        default_factory=list, description="Raw timestamped sleep stage segments"
+    )
 
 
 class Workout(BaseEntity):
@@ -102,8 +118,8 @@ class HeartRateSample(BaseEntity):
     timestamp: datetime = Field(description="Measurement time")
     local_date: str | None = Field(None, description="Measurement date in the source timezone")
     bpm: int = Field(ge=0, description="Heart rate in beats per minute")
-    sample_type: Literal["resting", "active", "passive", "workout"] = Field(
-        default="passive", description="Type of measurement"
+    sample_type: Literal["resting", "active", "passive", "workout", "single", "abnormal"] = (
+        Field(default="passive", description="Type of measurement")
     )
     metadata: dict[str, Any] = Field(default_factory=dict, description="Provider metadata")
 
@@ -112,15 +128,37 @@ class SpO2Sample(BaseEntity):
     """Blood oxygen saturation measurement."""
 
     timestamp: datetime = Field(description="Measurement time")
+    local_date: str | None = Field(None, description="Measurement date in the source timezone")
     spo2_pct: int = Field(ge=0, le=100, description="SpO2 percentage")
+    sample_type: Literal["auto", "single", "sleep"] = Field(
+        default="auto", description="Type of SpO2 measurement"
+    )
+    metadata: dict[str, Any] = Field(default_factory=dict, description="Provider metadata")
 
 
 class StressSample(BaseEntity):
     """Stress level measurement."""
 
     timestamp: datetime = Field(description="Measurement time")
+    local_date: str | None = Field(None, description="Measurement date in the source timezone")
     stress_score: int = Field(ge=0, le=100, description="Stress score")
-    level: Literal["low", "medium", "high"] = Field(description="Stress level category")
+    level: Literal["relax", "low", "medium", "high"] = Field(
+        description="Stress level category"
+    )
+    sample_type: Literal["auto", "single", "high_alert"] = Field(
+        default="auto", description="Type of stress measurement"
+    )
+    metadata: dict[str, Any] = Field(default_factory=dict, description="Provider metadata")
+
+
+class DailyHealthMetric(BaseEntity):
+    """Normalized daily wellness or readiness metric."""
+
+    date: str = Field(description="Calendar date in YYYY-MM-DD format")
+    metric_key: str = Field(description="Canonical metric key (resting_heart_rate, vo2_max, etc.)")
+    value: float = Field(description="Primary numeric value")
+    unit: str | None = Field(None, description="Unit for the value")
+    payload: dict[str, Any] = Field(default_factory=dict, description="Structured detail payload")
 
 
 class UserProfile(BaseModel):
@@ -128,8 +166,8 @@ class UserProfile(BaseModel):
 
     user_id: str = Field(description="User identifier")
     display_name: str | None = Field(None, description="Display name")
-    birth_year: int | None = Field(None, description="Birth year")
-    sex: Literal["male", "female", "other"] | None = Field(None, description="Sex")
+    birth_year: int | None = None
+    sex: Literal["male", "female", "other"] | None = None
     height_cm: float | None = Field(None, gt=0, description="Height in cm")
     timezone: str = Field(default="UTC", description="User timezone")
     devices: list[dict[str, Any]] = Field(default_factory=list, description="Connected devices")
@@ -139,10 +177,15 @@ class DeviceInfo(BaseModel):
     """Connected device information."""
 
     device_id: str = Field(description="Device identifier")
-    device_type: str = Field(description="Type (band, watch, scale)")
+    device_name: str | None = Field(None, description="Device display name")
+    device_type: str = Field(default="wearable", description="Type (band, watch, scale)")
     model: str = Field(description="Device model")
     firmware_version: str | None = Field(None, description="Firmware version")
+    battery_level: int | None = Field(None, ge=0, le=100, description="Battery percentage")
+    is_active: bool | None = Field(None, description="Whether device is active")
+    capabilities: list[str] = Field(default_factory=list, description="Supported device features")
     last_sync_at: datetime | None = Field(None, description="Last sync time")
+    metadata: dict[str, Any] = Field(default_factory=dict, description="Non-sensitive metadata")
 
 
 class DataCoverage(BaseModel):

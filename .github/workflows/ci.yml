@@ -34,3 +34,8 @@ jobs:
           wheel-smoke/bin/python -m pip install --upgrade pip
           wheel-smoke/bin/python -m pip install dist/*.whl
           wheel-smoke/bin/mi-fitness-mcp --help
+          wheel-smoke/bin/mi-fitness-mcp serve --help
+          wheel-smoke/bin/mi-fitness-mcp setup --help
+          wheel-smoke/bin/mi-fitness-mcp doctor --help
+          wheel-smoke/bin/mi-fitness-mcp paths --help
+          wheel-smoke/bin/mi-fitness-mcp sync --help

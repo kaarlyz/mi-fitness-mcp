@@ -11,8 +11,12 @@ from typing import Any
 from ..models import (
     BodyMeasurement,
     DailyActivity,
+    DailyHealthMetric,
+    DeviceInfo,
     HeartRateSample,
     SleepSession,
+    SpO2Sample,
+    StressSample,
     Workout,
 )
 from .migrations import LATEST_SCHEMA_VERSION, Migration, run_migrations
@@ -37,6 +41,7 @@ class Database:
         """
         self.db_path = Path(db_path)
         self.busy_timeout = busy_timeout
+        self._batch_conn: sqlite3.Connection | None = None
         self._init_db()
 
     def _init_db(self) -> None:
@@ -61,6 +66,63 @@ class Database:
     def _device_key(device_id: str | None) -> str:
         return device_id or ""
 
+    @contextmanager
+    def batch_transaction(self):
+        """Batch multiple upsert writes into a single SQLite transaction."""
+        if self._batch_conn is not None:
+            yield
+            return
+        with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            self._batch_conn = conn
+            try:
+                yield
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                self._batch_conn = None
+
+    @staticmethod
+    def _upsert_on_conn(
+        conn: sqlite3.Connection,
+        table: str,
+        lookup: dict[str, Any],
+        values: dict[str, Any],
+        mutable_fields: tuple[str, ...],
+        fallback_to_id: bool = False,
+    ) -> WriteOutcome:
+        where_clause = " AND ".join(f"{column} = ?" for column in lookup)
+        existing = conn.execute(
+            f"SELECT * FROM {table} WHERE {where_clause}", tuple(lookup.values())
+        ).fetchone()
+        matched_lookup = lookup
+        if existing is None and fallback_to_id:
+            matched_lookup = {"id": values["id"]}
+            existing = conn.execute(
+                f"SELECT * FROM {table} WHERE id = ?", (values["id"],)
+            ).fetchone()
+        if existing is None:
+            columns = ", ".join(values)
+            placeholders = ", ".join("?" for _ in values)
+            conn.execute(
+                f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
+                tuple(values.values()),
+            )
+            return WriteOutcome.INSERTED
+        if all(existing[field] == values[field] for field in mutable_fields):
+            return WriteOutcome.UNCHANGED
+        assignments = ", ".join(f"{field} = ?" for field in mutable_fields)
+        where_clause = " AND ".join(f"{column} = ?" for column in matched_lookup)
+        conn.execute(
+            f"UPDATE {table} SET {assignments}, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE {where_clause}",
+            tuple(values[field] for field in mutable_fields)
+            + tuple(matched_lookup.values()),
+        )
+        return WriteOutcome.UPDATED
+
     def _upsert_record(
         self,
         table: str,
@@ -69,40 +131,30 @@ class Database:
         mutable_fields: tuple[str, ...],
         fallback_to_id: bool = False,
     ) -> WriteOutcome:
+        if self._batch_conn is not None:
+            return self._upsert_on_conn(
+                self._batch_conn,
+                table,
+                lookup,
+                values,
+                mutable_fields,
+                fallback_to_id=fallback_to_id,
+            )
         with self._get_connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            where_clause = " AND ".join(f"{column} = ?" for column in lookup)
-            existing = conn.execute(
-                f"SELECT * FROM {table} WHERE {where_clause}", tuple(lookup.values())
-            ).fetchone()
-            matched_lookup = lookup
-            if existing is None and fallback_to_id:
-                matched_lookup = {"id": values["id"]}
-                existing = conn.execute(
-                    f"SELECT * FROM {table} WHERE id = ?", (values["id"],)
-                ).fetchone()
-            if existing is None:
-                columns = ", ".join(values)
-                placeholders = ", ".join("?" for _ in values)
-                conn.execute(
-                    f"INSERT INTO {table} ({columns}) VALUES ({placeholders})",
-                    tuple(values.values()),
-                )
-                conn.commit()
-                return WriteOutcome.INSERTED
-            if all(existing[field] == values[field] for field in mutable_fields):
-                conn.rollback()
-                return WriteOutcome.UNCHANGED
-            assignments = ", ".join(f"{field} = ?" for field in mutable_fields)
-            where_clause = " AND ".join(f"{column} = ?" for column in matched_lookup)
-            conn.execute(
-                f"UPDATE {table} SET {assignments}, updated_at = CURRENT_TIMESTAMP "
-                f"WHERE {where_clause}",
-                tuple(values[field] for field in mutable_fields)
-                + tuple(matched_lookup.values()),
+            outcome = self._upsert_on_conn(
+                conn,
+                table,
+                lookup,
+                values,
+                mutable_fields,
+                fallback_to_id=fallback_to_id,
             )
-            conn.commit()
-            return WriteOutcome.UPDATED
+            if outcome is WriteOutcome.UNCHANGED:
+                conn.rollback()
+            else:
+                conn.commit()
+            return outcome
 
     def upsert_daily_activity(self, activity: DailyActivity) -> WriteOutcome:
         values = {
@@ -151,14 +203,26 @@ class Database:
             "timezone": sleep.timezone,
             "collected_at": sleep.collected_at.isoformat() if sleep.collected_at else None,
             "sleep_id": sleep.sleep_id,
+            "local_date": sleep.local_date,
             "start_at": sleep.start_at.isoformat(),
             "end_at": sleep.end_at.isoformat(),
+            "go_bed_at": sleep.go_bed_at.isoformat() if sleep.go_bed_at else None,
+            "leave_bed_at": sleep.leave_bed_at.isoformat() if sleep.leave_bed_at else None,
             "duration_minutes": sleep.duration_minutes,
             "time_asleep_minutes": sleep.time_asleep_minutes,
             "time_awake_minutes": sleep.time_awake_minutes,
             "sleep_score": sleep.sleep_score,
+            "sleep_efficiency": sleep.sleep_efficiency,
+            "avg_hr": sleep.avg_hr,
+            "min_hr": sleep.min_hr,
+            "max_hr": sleep.max_hr,
+            "avg_spo2": sleep.avg_spo2,
+            "min_spo2": sleep.min_spo2,
+            "max_spo2": sleep.max_spo2,
+            "avg_breath_rate": sleep.avg_breath_rate,
             "is_nap": int(sleep.is_nap),
             "stages": json.dumps([stage.model_dump() for stage in sleep.stages], sort_keys=True),
+            "segments": json.dumps(sleep.segments, sort_keys=True),
         }
         immutable = {"id", "provider", "source_type", "user_id", "sleep_id"}
         mutable = tuple(field for field in values if field not in immutable)
@@ -279,6 +343,118 @@ class Database:
     def insert_heart_rate_sample(self, sample: HeartRateSample) -> bool:
         return self.upsert_heart_rate_sample(sample) is WriteOutcome.INSERTED
 
+    def upsert_spo2_sample(self, sample: SpO2Sample) -> WriteOutcome:
+        values = {
+            "id": sample.id,
+            "provider": sample.provider,
+            "source_type": sample.source_type,
+            "source_record_id": sample.source_record_id,
+            "user_id": sample.user_id,
+            "device_id": sample.device_id,
+            "timezone": sample.timezone,
+            "collected_at": sample.collected_at.isoformat() if sample.collected_at else None,
+            "timestamp": sample.timestamp.isoformat(),
+            "timestamp_utc": sample.timestamp.isoformat(),
+            "local_date": sample.local_date,
+            "spo2_pct": sample.spo2_pct,
+            "sample_type": sample.sample_type,
+            "metadata": json.dumps(sample.metadata, sort_keys=True),
+        }
+        immutable = {"id", "provider", "source_type", "user_id"}
+        mutable = tuple(field for field in values if field not in immutable)
+        return self._upsert_record("spo2_samples", {"id": sample.id}, values, mutable)
+
+    def insert_spo2_sample(self, sample: SpO2Sample) -> bool:
+        return self.upsert_spo2_sample(sample) is WriteOutcome.INSERTED
+
+    def upsert_stress_sample(self, sample: StressSample) -> WriteOutcome:
+        values = {
+            "id": sample.id,
+            "provider": sample.provider,
+            "source_type": sample.source_type,
+            "source_record_id": sample.source_record_id,
+            "user_id": sample.user_id,
+            "device_id": sample.device_id,
+            "timezone": sample.timezone,
+            "collected_at": sample.collected_at.isoformat() if sample.collected_at else None,
+            "timestamp": sample.timestamp.isoformat(),
+            "timestamp_utc": sample.timestamp.isoformat(),
+            "local_date": sample.local_date,
+            "stress_score": sample.stress_score,
+            "level": sample.level,
+            "sample_type": sample.sample_type,
+            "metadata": json.dumps(sample.metadata, sort_keys=True),
+        }
+        immutable = {"id", "provider", "source_type", "user_id"}
+        mutable = tuple(field for field in values if field not in immutable)
+        return self._upsert_record("stress_samples", {"id": sample.id}, values, mutable)
+
+    def insert_stress_sample(self, sample: StressSample) -> bool:
+        return self.upsert_stress_sample(sample) is WriteOutcome.INSERTED
+
+    def upsert_daily_metric(self, metric: DailyHealthMetric) -> WriteOutcome:
+        device_key = self._device_key(metric.device_id)
+        values = {
+            "id": metric.id,
+            "provider": metric.provider,
+            "source_type": metric.source_type,
+            "source_record_id": metric.source_record_id,
+            "user_id": metric.user_id,
+            "device_id": metric.device_id,
+            "device_key": device_key,
+            "timezone": metric.timezone,
+            "collected_at": metric.collected_at.isoformat() if metric.collected_at else None,
+            "date": metric.date,
+            "metric_key": metric.metric_key,
+            "value": metric.value,
+            "unit": metric.unit,
+            "payload": json.dumps(metric.payload, sort_keys=True),
+        }
+        immutable = {"id", "provider", "source_type", "user_id"}
+        mutable = tuple(field for field in values if field not in immutable)
+        return self._upsert_record(
+            "daily_metrics",
+            {
+                "user_id": metric.user_id,
+                "date": metric.date,
+                "metric_key": metric.metric_key,
+                "device_key": device_key,
+            },
+            values,
+            mutable,
+            fallback_to_id=True,
+        )
+
+    def insert_daily_metric(self, metric: DailyHealthMetric) -> bool:
+        return self.upsert_daily_metric(metric) is WriteOutcome.INSERTED
+
+    def upsert_device(
+        self, device: DeviceInfo, user_id: str, provider: str = "mi_fitness"
+    ) -> WriteOutcome:
+        values = {
+            "id": f"{provider}_device_{user_id}_{device.device_id}",
+            "provider": provider,
+            "user_id": user_id,
+            "device_id": device.device_id,
+            "device_name": device.device_name,
+            "device_type": device.device_type,
+            "model": device.model,
+            "firmware_version": device.firmware_version,
+            "battery_level": device.battery_level,
+            "is_active": int(device.is_active) if device.is_active is not None else None,
+            "capabilities": json.dumps(device.capabilities, sort_keys=True),
+            "metadata": json.dumps(device.metadata, sort_keys=True),
+            "last_sync_at": device.last_sync_at.isoformat() if device.last_sync_at else None,
+        }
+        immutable = {"id", "provider", "user_id", "device_id"}
+        mutable = tuple(field for field in values if field not in immutable)
+        return self._upsert_record(
+            "devices",
+            {"user_id": user_id, "device_id": device.device_id},
+            values,
+            mutable,
+        )
+
     def update_sync_state(
         self,
         data_type: str,
@@ -398,7 +574,8 @@ class Database:
                 """
                 SELECT * FROM sleep_sessions
                 WHERE user_id = ?
-                AND date(start_at) >= ? AND date(start_at) <= ?
+                AND COALESCE(local_date, date(start_at)) >= ?
+                AND COALESCE(local_date, date(start_at)) <= ?
                 ORDER BY start_at
                 """,
                 (user_id, start_date, end_date),
@@ -425,6 +602,26 @@ class Database:
             ).fetchall()
             return [dict(row) for row in rows]
 
+    def _query_timestamped_table(
+        self,
+        table: str,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+    ) -> list[dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM {table}
+                WHERE user_id = ?
+                AND COALESCE(local_date, date(timestamp)) >= ?
+                AND COALESCE(local_date, date(timestamp)) <= ?
+                ORDER BY timestamp
+                """,
+                (user_id, start_date, end_date),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
     def query_body_measurements(
         self,
         user_id: str,
@@ -432,18 +629,9 @@ class Database:
         end_date: str,
     ) -> list[dict[str, Any]]:
         """Query body measurement records."""
-        with self._get_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM body_measurements
-                WHERE user_id = ?
-                AND COALESCE(local_date, date(timestamp)) >= ?
-                AND COALESCE(local_date, date(timestamp)) <= ?
-                ORDER BY timestamp
-                """,
-                (user_id, start_date, end_date),
-            ).fetchall()
-            return [dict(row) for row in rows]
+        return self._query_timestamped_table(
+            "body_measurements", user_id, start_date, end_date
+        )
 
     def query_heart_rate_samples(
         self,
@@ -451,121 +639,112 @@ class Database:
         start_date: str,
         end_date: str,
     ) -> list[dict[str, Any]]:
+        return self._query_timestamped_table(
+            "heart_rate_samples", user_id, start_date, end_date
+        )
+
+    def query_spo2_samples(
+        self,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+    ) -> list[dict[str, Any]]:
+        """Query blood oxygen saturation samples."""
+        return self._query_timestamped_table("spo2_samples", user_id, start_date, end_date)
+
+    def query_stress_samples(
+        self,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+    ) -> list[dict[str, Any]]:
+        """Query stress measurement samples."""
+        return self._query_timestamped_table("stress_samples", user_id, start_date, end_date)
+
+    def query_daily_metrics(
+        self,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+        metric_keys: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Query normalized daily wellness and readiness metrics."""
+        with self._get_connection() as conn:
+            if metric_keys:
+                placeholders = ", ".join("?" for _ in metric_keys)
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM daily_metrics
+                    WHERE user_id = ? AND date >= ? AND date <= ?
+                    AND metric_key IN ({placeholders})
+                    ORDER BY date, metric_key
+                    """,
+                    (user_id, start_date, end_date, *metric_keys),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM daily_metrics
+                    WHERE user_id = ? AND date >= ? AND date <= ?
+                    ORDER BY date, metric_key
+                    """,
+                    (user_id, start_date, end_date),
+                ).fetchall()
+            return [dict(row) for row in rows]
+
+    def query_devices(self, user_id: str) -> list[dict[str, Any]]:
+        """Query synced wearable devices for a user."""
         with self._get_connection() as conn:
             rows = conn.execute(
                 """
-                SELECT * FROM heart_rate_samples
+                SELECT * FROM devices
                 WHERE user_id = ?
-                AND COALESCE(local_date, date(timestamp)) >= ?
-                AND COALESCE(local_date, date(timestamp)) <= ?
-                ORDER BY timestamp
+                ORDER BY COALESCE(is_active, 0) DESC, updated_at DESC
                 """,
-                (user_id, start_date, end_date),
+                (user_id,),
             ).fetchall()
             return [dict(row) for row in rows]
 
     def get_data_coverage(self, user_id: str) -> list[dict[str, Any]]:
-        """Get data coverage statistics."""
+        """Get data coverage statistics across all tracked health tables."""
+        coverage_sources = (
+            ("daily_activity", "daily_activity", "date"),
+            ("sleep", "sleep_sessions", "COALESCE(local_date, date(start_at))"),
+            ("workouts", "workouts", "COALESCE(local_date, date(start_at))"),
+            ("body_measurements", "body_measurements", "date(timestamp)"),
+            ("heart_rate", "heart_rate_samples", "date(timestamp)"),
+            ("spo2", "spo2_samples", "COALESCE(local_date, date(timestamp))"),
+            ("stress", "stress_samples", "COALESCE(local_date, date(timestamp))"),
+            ("daily_metrics", "daily_metrics", "date"),
+        )
         with self._get_connection() as conn:
             results = []
-
-            # Activity coverage
-            row = conn.execute(
-                """
-                SELECT
-                    MIN(date) as first_date,
-                    MAX(date) as last_date,
-                    COUNT(DISTINCT date) as days_with_data
-                FROM daily_activity
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            ).fetchone()
-            if row and row["first_date"]:
-                results.append(
-                    {
-                        "data_type": "daily_activity",
-                        **dict(row),
-                    }
-                )
-
-            # Sleep coverage
-            row = conn.execute(
-                """
-                SELECT
-                    MIN(date(start_at)) as first_date,
-                    MAX(date(start_at)) as last_date,
-                    COUNT(DISTINCT date(start_at)) as days_with_data
-                FROM sleep_sessions
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            ).fetchone()
-            if row and row["first_date"]:
-                results.append(
-                    {
-                        "data_type": "sleep",
-                        **dict(row),
-                    }
-                )
-
-            # Workouts coverage
-            row = conn.execute(
-                """
-                SELECT
-                    MIN(COALESCE(local_date, date(start_at))) as first_date,
-                    MAX(COALESCE(local_date, date(start_at))) as last_date,
-                    COUNT(DISTINCT COALESCE(local_date, date(start_at))) as days_with_data
-                FROM workouts
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            ).fetchone()
-            if row and row["first_date"]:
-                results.append(
-                    {
-                        "data_type": "workouts",
-                        **dict(row),
-                    }
-                )
-
-            # Body measurements coverage
-            row = conn.execute(
-                """
-                SELECT
-                    MIN(date(timestamp)) as first_date,
-                    MAX(date(timestamp)) as last_date,
-                    COUNT(DISTINCT date(timestamp)) as days_with_data
-                FROM body_measurements
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            ).fetchone()
-            if row and row["first_date"]:
-                results.append(
-                    {
-                        "data_type": "body_measurements",
-                        **dict(row),
-                    }
-                )
-
-            row = conn.execute(
-                """
-                SELECT
-                    MIN(date(timestamp)) as first_date,
-                    MAX(date(timestamp)) as last_date,
-                    COUNT(DISTINCT date(timestamp)) as days_with_data
-                FROM heart_rate_samples
-                WHERE user_id = ?
-                """,
-                (user_id,),
-            ).fetchone()
-            if row and row["first_date"]:
-                results.append(
-                    {
-                        "data_type": "heart_rate",
-                        **dict(row),
-                    }
-                )
-
+            for data_type, table, date_expr in coverage_sources:
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        MIN({date_expr}) as first_date,
+                        MAX({date_expr}) as last_date,
+                        COUNT(DISTINCT {date_expr}) as days_with_data
+                    FROM {table}
+                    WHERE user_id = ?
+                    """,
+                    (user_id,),
+                ).fetchone()
+                if row and row["first_date"]:
+                    results.append({"data_type": data_type, **dict(row)})
             return results
+
+    def get_sole_user_id(self) -> str | None:
+        """Return the sole cached non-placeholder user_id from sync_state, if unique."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT user_id
+                FROM sync_state
+                WHERE user_id IS NOT NULL AND user_id != 'unknown'
+                """
+            ).fetchall()
+        if len(rows) == 1:
+            return str(rows[0]["user_id"])
+        return None

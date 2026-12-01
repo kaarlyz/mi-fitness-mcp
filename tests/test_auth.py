@@ -1,10 +1,13 @@
 import base64
 import importlib
 import json
+import os
+import stat
 from typing import Any, cast
 
 import httpx
 import pytest
+from keyring.errors import NoKeyringError
 
 from mi_fitness_mcp import auth
 from mi_fitness_mcp import runtime as runtime_module
@@ -227,3 +230,84 @@ def test_credential_store_migrates_legacy_entries(monkeypatch):
     assert stored == {"user_id": "legacy-user", "pass_token": "legacy-token", "version": 1}
     assert (auth.SERVICE_NAME, auth_module.LEGACY_USER_ACCOUNT) not in passwords
     assert (auth.SERVICE_NAME, auth_module.LEGACY_TOKEN_ACCOUNT) not in passwords
+
+
+def test_save_and_load_falls_back_to_restricted_file_when_keyring_unavailable(
+    monkeypatch, tmp_path
+):
+    creds_file = tmp_path / "cfg" / "credentials.json"
+    monkeypatch.delenv("MI_FITNESS_CREDENTIAL_STORE", raising=False)
+    monkeypatch.delenv("MI_FITNESS_USER_ID", raising=False)
+    monkeypatch.delenv("MI_FITNESS_PASS_TOKEN", raising=False)
+    monkeypatch.setenv("MI_FITNESS_CREDENTIALS_PATH", str(creds_file))
+
+    def fail_keyring(*_args, **_kwargs):
+        raise NoKeyringError("No recommended backend was available")
+
+    monkeypatch.setattr(auth.keyring, "set_password", fail_keyring)
+    monkeypatch.setattr(auth.keyring, "get_password", fail_keyring)
+    monkeypatch.setattr(auth.keyring, "delete_password", fail_keyring)
+
+    stored_in = auth.save_mi_fitness_token("account-1234", "secret-token")
+
+    assert stored_in == "file"
+    assert creds_file.exists()
+    if os.name == "posix":
+        assert stat.S_IMODE(creds_file.stat().st_mode) == 0o600
+
+    assert auth.resolve_credentials_with_source() == ("account-1234", "secret-token", "file")
+    assert auth.load_mi_fitness_token() == ("account-1234", "secret-token")
+
+    auth.delete_mi_fitness_token()
+    assert not creds_file.exists()
+
+
+def test_load_falls_back_to_environment_when_keyring_unavailable(monkeypatch, tmp_path):
+    monkeypatch.delenv("MI_FITNESS_CREDENTIAL_STORE", raising=False)
+    monkeypatch.setenv("MI_FITNESS_CREDENTIALS_PATH", str(tmp_path / "missing.json"))
+    monkeypatch.setenv("MI_FITNESS_USER_ID", "env-user-9999")
+    monkeypatch.setenv("MI_FITNESS_PASS_TOKEN", "env-pass-token")
+
+    def fail_keyring(*_args, **_kwargs):
+        raise NoKeyringError("No recommended backend was available")
+
+    monkeypatch.setattr(auth.keyring, "get_password", fail_keyring)
+
+    assert auth.resolve_credentials_with_source() == ("env-user-9999", "env-pass-token", "env")
+    assert auth.load_mi_fitness_token() == ("env-user-9999", "env-pass-token")
+
+
+@pytest.mark.asyncio
+async def test_runtime_handles_readonly_env_store_on_token_refresh(monkeypatch, tmp_path, caplog):
+    monkeypatch.setenv("MI_FITNESS_CREDENTIAL_STORE", "env")
+
+    class Adapter:
+        user_id = "user-1"
+        pass_token = "refreshed-secret-token"
+        region = "sg"
+        last_error = None
+        closed = False
+
+        async def connect(self):
+            return True
+
+        def get_user_id(self):
+            return self.user_id
+
+        def get_available_data_types(self):
+            return ["daily_activity"]
+
+        async def close(self):
+            self.closed = True
+
+    adapter = Adapter()
+    monkeypatch.setattr(runtime_module, "MiFitnessCloudAdapter", lambda **kwargs: adapter)
+
+    runtime = await runtime_module.create_runtime(
+        Config(mode="mi_fitness_cloud", database_path=tmp_path / "runtime.db"),
+        ("user-1", "old-token"),
+    )
+    await runtime.close()
+
+    assert adapter.closed is True
+    assert "refreshed-secret-token" not in caplog.text

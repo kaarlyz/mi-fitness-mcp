@@ -51,3 +51,25 @@ def test_load_config_marks_legacy_no_op_keys_as_deprecated(tmp_path, monkeypatch
             "logs_path",
         )
     )
+
+
+def test_save_config_omits_deprecated_no_op_keys(tmp_path, monkeypatch, caplog):
+    config_file = tmp_path / "config.json"
+    monkeypatch.setattr("mi_fitness_mcp.config.get_config_path", lambda: config_file)
+
+    save_config(Config(mode="mi_fitness_cloud", region="sg", timezone="Asia/Jakarta"))
+    raw = json.loads(config_file.read_text(encoding="utf-8"))
+    for key in (
+        "auto_sync_on_start",
+        "stale_after_minutes",
+        "store_raw_payloads",
+        "default_lookback_days",
+        "logs_path",
+    ):
+        assert key not in raw
+
+    with caplog.at_level(logging.WARNING, logger="mi_fitness_mcp.config"):
+        loaded = load_config()
+
+    assert loaded.timezone == "Asia/Jakarta"
+    assert "retained but ignored" not in caplog.text

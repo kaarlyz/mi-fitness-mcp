@@ -149,7 +149,8 @@ async def test_sync_data_schema_enumerates_supported_types():
     item_schema = tools["sync_data"].inputSchema["properties"]["data_types"]["items"]
 
     assert item_schema["enum"] == server.SYNC_DATA_TYPES
-    assert "sleep" not in item_schema["enum"]
+    for expected_type in ("sleep", "spo2", "stress", "daily_metrics"):
+        assert expected_type in item_schema["enum"]
 
 
 @pytest.mark.asyncio

@@ -97,9 +97,8 @@ def save_config(config: Config) -> None:
     config_path = get_config_path()
     config_path.parent.mkdir(parents=True, exist_ok=True)
 
-    data = config.model_dump()
+    data = config.model_dump(exclude=set(DEPRECATED_NO_OP_KEYS))
     data["database_path"] = str(data["database_path"])
-    data["logs_path"] = str(data["logs_path"])
 
     with open(config_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)

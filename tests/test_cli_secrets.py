@@ -119,3 +119,63 @@ def test_doctor_masks_stored_user_id_and_never_prints_token(monkeypatch, capsys,
 
 async def _close_runtime():
     return None
+
+
+def test_setup_preserves_existing_timezone_and_supports_timezone_flag(monkeypatch, tmp_path):
+    config_file = tmp_path / "config.json"
+    monkeypatch.setattr(cli, "get_config_path", lambda: config_file)
+    monkeypatch.setattr("mi_fitness_mcp.config.get_config_path", lambda: config_file)
+    monkeypatch.setattr(cli, "save_mi_fitness_token", lambda user_id, pass_token, **_kwargs: "file")
+    monkeypatch.delenv("MI_FITNESS_TIMEZONE", raising=False)
+
+    cli.cmd_setup(
+        _setup_args(
+            user_id="account-12345678",
+            pass_token="cli-token",
+            region="sg",
+            timezone="Asia/Jakarta",
+        )
+    )
+    first_loaded = cli.load_config()
+    assert first_loaded.timezone == "Asia/Jakarta"
+    assert first_loaded.region == "sg"
+
+    # Re-running setup without --timezone preserves the previously configured timezone
+    cli.cmd_setup(
+        _setup_args(
+            user_id="account-12345678",
+            pass_token="cli-token",
+            region="de",
+        )
+    )
+    second_loaded = cli.load_config()
+    assert second_loaded.timezone == "Asia/Jakarta"
+    assert second_loaded.region == "de"
+
+
+def test_paths_command_masks_account_id_and_never_prints_token(monkeypatch, capsys, tmp_path):
+    user_id = "account-12345678"
+    pass_token = "super-secret-pass-token"
+    config_file = tmp_path / "config.json"
+    creds_file = tmp_path / "credentials.json"
+    db_file = tmp_path / "mi_fitness.db"
+    config = cli.Config(mode="mi_fitness_cloud", database_path=db_file)
+
+    monkeypatch.setattr(cli, "get_config_path", lambda: config_file)
+    monkeypatch.setattr(cli, "get_credentials_path", lambda: creds_file)
+    monkeypatch.setattr(cli, "load_config", lambda: config)
+    monkeypatch.setattr(cli, "get_keyring_status", lambda: (False, "no OS Secret Service"))
+    monkeypatch.setattr(
+        cli,
+        "resolve_credentials_with_source",
+        lambda: (user_id, pass_token, "file"),
+    )
+
+    cli.cmd_paths(argparse.Namespace())
+
+    output = capsys.readouterr().out
+    assert user_id not in output
+    assert pass_token not in output
+    assert "************5678" in output
+    assert str(config_file) in output
+    assert str(creds_file) in output

@@ -19,9 +19,13 @@
             "type": "string",
             "enum": [
               "daily_activity",
-              "heart_rate",
+              "sleep",
+              "workouts",
               "body_measurements",
-              "workouts"
+              "heart_rate",
+              "spo2",
+              "stress",
+              "daily_metrics"
             ]
           }
         },
@@ -65,7 +69,7 @@
   },
   {
     "name": "query_metric_series",
-    "description": "Query metric series",
+    "description": "Query metric series across activity, body, sleep, SpO2, stress, and daily metrics",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -75,7 +79,25 @@
             "steps",
             "distance_m",
             "active_kcal",
-            "weight_kg"
+            "floors",
+            "active_minutes",
+            "weight_kg",
+            "sleep_minutes",
+            "sleep_score",
+            "sleep_efficiency",
+            "avg_breath_rate",
+            "spo2_pct",
+            "stress_score",
+            "resting_heart_rate",
+            "vo2_max",
+            "training_load",
+            "pai",
+            "vitality",
+            "valid_stand",
+            "intensity",
+            "energy",
+            "body_momentum",
+            "light_sensitivity_value"
           ]
         },
         "start_date": {
@@ -111,6 +133,31 @@
     }
   },
   {
+    "name": "query_sleep",
+    "description": "Query sleep sessions, sleep stages, respiratory rate, SpO2, HR, and efficiency",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "start_date": {
+          "type": "string"
+        },
+        "end_date": {
+          "type": "string"
+        },
+        "include_segments": {
+          "type": "boolean"
+        },
+        "include_naps": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "start_date",
+        "end_date"
+      ]
+    }
+  },
+  {
     "name": "query_heart_rate",
     "description": "Query heart rate samples",
     "inputSchema": {
@@ -128,7 +175,9 @@
             "resting",
             "active",
             "passive",
-            "workout"
+            "workout",
+            "single",
+            "abnormal"
           ]
         },
         "limit": {
@@ -140,6 +189,114 @@
         "start_date",
         "end_date"
       ]
+    }
+  },
+  {
+    "name": "query_spo2",
+    "description": "Query blood oxygen saturation (SpO2) samples and summary stats",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "start_date": {
+          "type": "string"
+        },
+        "end_date": {
+          "type": "string"
+        },
+        "sample_type": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "single",
+            "sleep"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "start_date",
+        "end_date"
+      ]
+    }
+  },
+  {
+    "name": "query_stress",
+    "description": "Query stress measurements and relaxation/load distribution",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "start_date": {
+          "type": "string"
+        },
+        "end_date": {
+          "type": "string"
+        },
+        "sample_type": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "single",
+            "high_alert"
+          ]
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "start_date",
+        "end_date"
+      ]
+    }
+  },
+  {
+    "name": "query_daily_metrics",
+    "description": "Query daily Band/watch metrics (RHR, VO2 max, training load, PAI, vitality, standing, intensity, energy)",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "start_date": {
+          "type": "string"
+        },
+        "end_date": {
+          "type": "string"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "resting_heart_rate",
+              "vo2_max",
+              "training_load",
+              "pai",
+              "vitality",
+              "valid_stand",
+              "intensity",
+              "energy",
+              "floors",
+              "body_momentum",
+              "light_sensitivity_value"
+            ]
+          }
+        }
+      },
+      "required": [
+        "start_date",
+        "end_date"
+      ]
+    }
+  },
+  {
+    "name": "get_health_highlights",
+    "description": "Fetch Xiaomi Health precomputed summary highlights and multi-week trends",
+    "inputSchema": {
+      "type": "object",
+      "properties": {}
     }
   },
   {

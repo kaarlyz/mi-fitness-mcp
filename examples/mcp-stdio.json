@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "mi-fitness": {
+      "command": "/path/to/mi-fitness-mcp/.venv/bin/mi-fitness-mcp",
+      "args": ["serve"],
+      "env": {
+        "MI_FITNESS_CREDENTIAL_STORE": "auto"
+      }
+    }
+  }
+}

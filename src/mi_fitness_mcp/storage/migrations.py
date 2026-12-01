@@ -267,6 +267,88 @@ def _add_workout_local_dates(conn: sqlite3.Connection) -> None:
     )
 
 
+def _add_extended_band_metrics(conn: sqlite3.Connection) -> None:
+    for col_def in (
+        "local_date TEXT",
+        "go_bed_at TIMESTAMP",
+        "leave_bed_at TIMESTAMP",
+        "avg_hr INTEGER",
+        "min_hr INTEGER",
+        "max_hr INTEGER",
+        "avg_spo2 INTEGER",
+        "min_spo2 INTEGER",
+        "max_spo2 INTEGER",
+        "avg_breath_rate INTEGER",
+        "sleep_efficiency INTEGER",
+        "segments TEXT",
+    ):
+        conn.execute(f"ALTER TABLE sleep_sessions ADD COLUMN {col_def}")
+    conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_sleep_sessions_user_local_date
+        ON sleep_sessions(user_id, local_date)
+        """
+    )
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS spo2_samples (
+            id TEXT PRIMARY KEY, provider TEXT NOT NULL, source_type TEXT NOT NULL,
+            source_record_id TEXT, user_id TEXT NOT NULL, device_id TEXT,
+            timezone TEXT DEFAULT 'UTC', collected_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            timestamp TIMESTAMP NOT NULL, timestamp_utc TIMESTAMP, local_date TEXT,
+            spo2_pct INTEGER NOT NULL, sample_type TEXT DEFAULT 'auto',
+            metadata TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_spo2_user_time ON spo2_samples(user_id, timestamp)",
+        "CREATE INDEX IF NOT EXISTS idx_spo2_user_local_date ON spo2_samples(user_id, local_date)",
+        """
+        CREATE TABLE IF NOT EXISTS stress_samples (
+            id TEXT PRIMARY KEY, provider TEXT NOT NULL, source_type TEXT NOT NULL,
+            source_record_id TEXT, user_id TEXT NOT NULL, device_id TEXT,
+            timezone TEXT DEFAULT 'UTC', collected_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            timestamp TIMESTAMP NOT NULL, timestamp_utc TIMESTAMP, local_date TEXT,
+            stress_score INTEGER NOT NULL, level TEXT NOT NULL,
+            sample_type TEXT DEFAULT 'auto', metadata TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_stress_user_time ON stress_samples(user_id, timestamp)",
+        "CREATE INDEX IF NOT EXISTS idx_stress_user_local_date ON stress_samples(user_id, local_date)",
+        """
+        CREATE TABLE IF NOT EXISTS daily_metrics (
+            id TEXT PRIMARY KEY, provider TEXT NOT NULL, source_type TEXT NOT NULL,
+            source_record_id TEXT, user_id TEXT NOT NULL, device_id TEXT,
+            device_key TEXT NOT NULL DEFAULT '', timezone TEXT DEFAULT 'UTC',
+            collected_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            date TEXT NOT NULL, metric_key TEXT NOT NULL,
+            value REAL NOT NULL, unit TEXT, payload TEXT,
+            UNIQUE(user_id, date, metric_key, device_key)
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_daily_metrics_lookup ON daily_metrics(user_id, metric_key, date)",
+        """
+        CREATE TABLE IF NOT EXISTS devices (
+            id TEXT PRIMARY KEY, provider TEXT NOT NULL, user_id TEXT NOT NULL,
+            device_id TEXT NOT NULL, device_name TEXT, device_type TEXT DEFAULT 'wearable',
+            model TEXT NOT NULL, firmware_version TEXT, battery_level INTEGER,
+            is_active BOOLEAN, capabilities TEXT, metadata TEXT,
+            last_sync_at TIMESTAMP,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(user_id, device_id)
+        )
+        """,
+    )
+    for statement in statements:
+        conn.execute(statement)
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     Migration(1, _create_v1_schema),
     Migration(2, _scope_cloud_record_ids),
@@ -277,6 +359,7 @@ MIGRATIONS: tuple[Migration, ...] = (
     Migration(7, _add_official_workout_metrics),
     Migration(8, _add_device_keys, destructive=True),
     Migration(9, _add_workout_local_dates),
+    Migration(10, _add_extended_band_metrics),
 )
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
 

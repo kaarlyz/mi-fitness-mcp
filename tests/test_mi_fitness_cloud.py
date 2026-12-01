@@ -317,20 +317,32 @@ async def test_discovery_uses_rolling_dates_and_one_page_per_probe(monkeypatch):
 
     assert await adapter._discover_data_types() == [
         "daily_activity",
+        "sleep",
+        "workouts",
         "body_measurements",
         "heart_rate",
-        "workouts",
+        "spo2",
+        "stress",
+        "daily_metrics",
     ]
     assert calls == [
         ("steps", "2026-05-23", "2026-07-22", "ru", 1),
-        ("heart_rate", "2026-05-23", "2026-07-22", "ru", 1),
+        ("sleep", "2026-05-23", "2026-07-22", "ru", 1),
         ("weight", "2026-05-23", "2026-07-22", "ru", 1),
+        ("heart_rate", "2026-05-23", "2026-07-22", "ru", 1),
+        ("spo2", "2026-05-23", "2026-07-22", "ru", 1),
+        ("stress", "2026-05-23", "2026-07-22", "ru", 1),
+        ("resting_heart_rate", "2026-05-23", "2026-07-22", "ru", 1),
     ]
     assert cast(Any, adapter).get_data_type_coverage() == {
         "daily_activity": False,
+        "sleep": False,
+        "workouts": False,
         "body_measurements": False,
         "heart_rate": False,
-        "workouts": False,
+        "spo2": False,
+        "stress": False,
+        "daily_metrics": False,
     }
 
 

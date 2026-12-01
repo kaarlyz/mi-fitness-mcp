@@ -29,14 +29,19 @@ htmlcov/
 *.swo
 *~
 
-# Local runtime data
+# Local runtime data & credentials
 logs/
 data/
 exports/
 tmp/
+.env.*
+!.env.example
 config.json
+credentials.json
 *.local.json
 *.sqlite
 *.sqlite-*
 *.db-*
 *.zip
+*.bak
+coverage.xml

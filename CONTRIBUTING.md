@@ -1,25 +1,28 @@
 # Contributing
 
-Thanks for contributing.
+Thanks for contributing to `mi-fitness-mcp`!
 
-## Local setup
+## Local Setup
 
 ```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
 pip install -e '.[dev]'
 ```
 
-## Before opening a change
+## Guidelines
 
-- keep local config, SQLite data, and captured cloud payloads out of git
-- never commit real `userId` or `passToken` values
-- keep README and examples aligned with actual supported data types
+- Keep local configs, databases (`*.db`), credential files (`credentials.json`), `.env`, and captured cloud payloads out of git.
+- Never commit real `userId`, `passToken`, `serviceToken`, or `ssecurity` values.
+- Keep `README.md`, `docs/`, and `tests/snapshots/list_tools.json` aligned with code changes.
+- Keep HTTP/cloud tests offline using `respx` mocks (`tests/conftest.py`).
 
-## Checks
+## Verification
+
+Run all checks before opening a pull request:
 
 ```bash
-ruff check src tests
-pytest
+ruff check .
+pytest -q
 python -m build
 ```

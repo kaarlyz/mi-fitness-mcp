@@ -60,24 +60,74 @@ class QueryService:
         granularity: str = "day",
         aggregation: str = "sum",
     ) -> list[dict[str, Any]]:
-        """Get time series for a metric."""
+        """Get time series for an activity, body, sleep, blood oxygen, stress, or daily metric."""
+        daily_metric_aliases = {
+            "resting_hr_bpm": "resting_heart_rate",
+            "resting_heart_rate": "resting_heart_rate",
+            "vo2_max": "vo2_max",
+            "training_load": "training_load",
+            "pai": "pai",
+            "vitality": "vitality",
+            "valid_stand": "valid_stand",
+            "intensity": "intensity",
+            "energy": "energy",
+            "body_momentum": "body_momentum",
+            "light_sensitivity_value": "light_sensitivity_value",
+        }
+
         if metric == "weight_kg":
             records = self.get_body_measurements(start_date, end_date, metrics=[metric])
             date_field = "local_date"
+            series = [
+                {
+                    "date": str(record.get(date_field) or record["timestamp"])[:10],
+                    "value": record[metric],
+                }
+                for record in records
+                if record.get(metric) is not None
+            ]
+        elif metric in ("sleep_minutes", "sleep_score", "sleep_efficiency", "avg_breath_rate"):
+            sessions = self.db.query_sleep_sessions(self.user_id, start_date, end_date)
+            field = "time_asleep_minutes" if metric == "sleep_minutes" else metric
+            series = [
+                {
+                    "date": str(row.get("local_date") or row["end_at"])[:10],
+                    "value": row[field],
+                }
+                for row in sessions
+                if row.get(field) is not None
+            ]
+        elif metric == "spo2_pct":
+            rows = self.db.query_spo2_samples(self.user_id, start_date, end_date)
+            series = [
+                {
+                    "date": str(row.get("local_date") or row["timestamp"])[:10],
+                    "value": row["spo2_pct"],
+                }
+                for row in rows
+            ]
+        elif metric == "stress_score":
+            rows = self.db.query_stress_samples(self.user_id, start_date, end_date)
+            series = [
+                {
+                    "date": str(row.get("local_date") or row["timestamp"])[:10],
+                    "value": row["stress_score"],
+                }
+                for row in rows
+            ]
+        elif metric in daily_metric_aliases:
+            canonical = daily_metric_aliases[metric]
+            rows = self.db.query_daily_metrics(
+                self.user_id, start_date, end_date, metric_keys=[canonical]
+            )
+            series = [{"date": row["date"], "value": row["value"]} for row in rows]
         else:
             records = self.get_daily_summaries(start_date, end_date)
-            date_field = "date"
-
-        series = []
-        for record in records:
-            value = record.get(metric)
-            if value is not None:
-                series.append(
-                    {
-                        "date": str(record.get(date_field) or record["timestamp"])[:10],
-                        "value": value,
-                    }
-                )
+            series = [
+                {"date": str(record["date"])[:10], "value": record[metric]}
+                for record in records
+                if record.get(metric) is not None
+            ]
 
         # Apply aggregation if needed
         if granularity == "day":
@@ -190,37 +240,88 @@ class QueryService:
         start_date: str,
         end_date: str,
         include_naps: bool = True,
+        include_segments: bool = False,
     ) -> list[dict[str, Any]]:
         """Get sleep sessions for date range."""
         records = self.db.query_sleep_sessions(self.user_id, start_date, end_date)
 
         sessions = []
         for record in records:
-            # Skip naps if not included
-            if not include_naps and record.get("is_nap"):
+            is_nap = bool(record.get("is_nap"))
+            if not include_naps and is_nap:
                 continue
 
-            session = {
+            stages = []
+            if record.get("stages"):
+                with suppress(json.JSONDecodeError, TypeError):
+                    stages = json.loads(record["stages"])
+
+            session: dict[str, Any] = {
                 "sleep_id": record["sleep_id"],
+                "local_date": record.get("local_date") or str(record["end_at"])[:10],
                 "start_at": record["start_at"],
                 "end_at": record["end_at"],
                 "duration_minutes": record["duration_minutes"],
                 "time_asleep_minutes": record["time_asleep_minutes"],
                 "time_awake_minutes": record["time_awake_minutes"],
                 "sleep_score": record.get("sleep_score"),
-                "is_nap": record.get("is_nap", False),
+                "is_nap": is_nap,
+                "stages": stages,
             }
-
-            # Parse stages if available
-            if record.get("stages"):
-                import json
-
-                with suppress(json.JSONDecodeError):
-                    session["stages"] = json.loads(record["stages"])
+            for optional in (
+                "go_bed_at",
+                "leave_bed_at",
+                "sleep_efficiency",
+                "avg_hr",
+                "min_hr",
+                "max_hr",
+                "avg_spo2",
+                "min_spo2",
+                "max_spo2",
+                "avg_breath_rate",
+                "device_id",
+            ):
+                if record.get(optional) is not None:
+                    session[optional] = record[optional]
+            if include_segments and record.get("segments"):
+                with suppress(json.JSONDecodeError, TypeError):
+                    session["segments"] = json.loads(record["segments"])
 
             sessions.append(session)
 
         return sessions
+
+    def summarize_sleep(
+        self,
+        start_date: str,
+        end_date: str,
+        include_segments: bool = False,
+        include_naps: bool = True,
+    ) -> dict[str, Any]:
+        """Get sleep sessions alongside aggregate sleep statistics."""
+        sessions = self.get_sleep_sessions(
+            start_date,
+            end_date,
+            include_naps=include_naps,
+            include_segments=include_segments,
+        )
+        night_sessions = [s for s in sessions if not s["is_nap"]]
+        scores = [s["sleep_score"] for s in night_sessions if s.get("sleep_score") is not None]
+        avg_asleep = (
+            round(sum(s["time_asleep_minutes"] for s in night_sessions) / len(night_sessions), 1)
+            if night_sessions
+            else 0.0
+        )
+        return {
+            "sessions": sessions,
+            "summary": {
+                "total_sessions": len(sessions),
+                "night_sessions": len(night_sessions),
+                "nap_sessions": len(sessions) - len(night_sessions),
+                "avg_night_asleep_minutes": avg_asleep,
+                "avg_sleep_score": round(sum(scores) / len(scores), 1) if scores else None,
+            },
+        }
 
     def get_workouts(
         self,
@@ -415,17 +516,148 @@ class QueryService:
         for record in records:
             if sample_type and record.get("sample_type") != sample_type:
                 continue
-            samples.append(
-                {
-                    "timestamp": record["timestamp"],
-                    "bpm": record["bpm"],
-                    "sample_type": record.get("sample_type", "passive"),
-                }
-            )
+            item: dict[str, Any] = {
+                "timestamp": record["timestamp"],
+                "bpm": record["bpm"],
+                "sample_type": record.get("sample_type", "passive"),
+            }
+            if record.get("metadata"):
+                with suppress(json.JSONDecodeError, TypeError):
+                    parsed_meta = json.loads(record["metadata"])
+                    if parsed_meta:
+                        item["metadata"] = parsed_meta
+            samples.append(item)
 
         if limit is not None:
             return samples[:limit]
         return samples
+
+    def get_spo2_samples(
+        self,
+        start_date: str,
+        end_date: str,
+        sample_type: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Get blood oxygen (SpO2) samples and summary stats."""
+        rows = self.db.query_spo2_samples(self.user_id, start_date, end_date)
+        samples = [
+            {
+                "timestamp": row["timestamp"],
+                "local_date": row.get("local_date") or str(row["timestamp"])[:10],
+                "spo2_pct": row["spo2_pct"],
+                "sample_type": row.get("sample_type", "auto"),
+            }
+            for row in rows
+            if not sample_type or row.get("sample_type") == sample_type
+        ]
+        values = [s["spo2_pct"] for s in samples]
+        limited = samples[:limit] if limit is not None else samples
+        return {
+            "samples": limited,
+            "count": len(limited),
+            "summary": {
+                "total_samples": len(samples),
+                "avg_spo2_pct": round(sum(values) / len(values), 1) if values else None,
+                "min_spo2_pct": min(values) if values else None,
+                "max_spo2_pct": max(values) if values else None,
+            },
+        }
+
+    def get_stress_samples(
+        self,
+        start_date: str,
+        end_date: str,
+        sample_type: str | None = None,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
+        """Get stress score samples and zone breakdown."""
+        rows = self.db.query_stress_samples(self.user_id, start_date, end_date)
+        samples = [
+            {
+                "timestamp": row["timestamp"],
+                "local_date": row.get("local_date") or str(row["timestamp"])[:10],
+                "stress_score": row["stress_score"],
+                "level": row["level"],
+                "sample_type": row.get("sample_type", "auto"),
+            }
+            for row in rows
+            if not sample_type or row.get("sample_type") == sample_type
+        ]
+        scores = [s["stress_score"] for s in samples]
+        level_counts: dict[str, int] = {"relax": 0, "low": 0, "medium": 0, "high": 0}
+        for sample in samples:
+            lvl = sample["level"]
+            level_counts[lvl] = level_counts.get(lvl, 0) + 1
+        limited = samples[:limit] if limit is not None else samples
+        return {
+            "samples": limited,
+            "count": len(limited),
+            "summary": {
+                "total_samples": len(samples),
+                "avg_stress_score": round(sum(scores) / len(scores), 1) if scores else None,
+                "min_stress_score": min(scores) if scores else None,
+                "max_stress_score": max(scores) if scores else None,
+                "level_counts": level_counts,
+            },
+        }
+
+    def get_daily_metrics(
+        self,
+        start_date: str,
+        end_date: str,
+        metrics: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Get normalized daily wellness and readiness metrics."""
+        rows = self.db.query_daily_metrics(
+            self.user_id, start_date, end_date, metric_keys=metrics
+        )
+        results = []
+        for row in rows:
+            entry: dict[str, Any] = {
+                "date": row["date"],
+                "metric_key": row["metric_key"],
+                "value": row["value"],
+            }
+            if row.get("unit") is not None:
+                entry["unit"] = row["unit"]
+            if row.get("device_id") is not None:
+                entry["device_id"] = row["device_id"]
+            if row.get("payload"):
+                with suppress(json.JSONDecodeError, TypeError):
+                    parsed_payload = json.loads(row["payload"])
+                    if parsed_payload:
+                        entry["payload"] = parsed_payload
+            results.append(entry)
+        return results
+
+    def get_devices(self) -> list[dict[str, Any]]:
+        """Get stored device profiles for the user."""
+        rows = self.db.query_devices(self.user_id)
+        devices: list[dict[str, Any]] = []
+        for row in rows:
+            meta = {}
+            caps = []
+            if row.get("metadata"):
+                with suppress(json.JSONDecodeError, TypeError):
+                    meta = json.loads(row["metadata"])
+            if row.get("capabilities"):
+                with suppress(json.JSONDecodeError, TypeError):
+                    caps = json.loads(row["capabilities"])
+            devices.append(
+                {
+                    "device_id": row["device_id"],
+                    "device_name": row.get("device_name"),
+                    "device_type": row.get("device_type"),
+                    "model": row["model"],
+                    "firmware_version": row.get("firmware_version"),
+                    "battery_level": row.get("battery_level"),
+                    "is_active": bool(row["is_active"]) if row.get("is_active") is not None else None,
+                    "capabilities": caps,
+                    "metadata": meta,
+                }
+            )
+        return devices
 
     def get_data_coverage(self, data_types: list[str] | None = None) -> list[dict[str, Any]]:
         """Get data coverage information."""

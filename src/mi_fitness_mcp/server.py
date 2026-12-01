@@ -1,9 +1,11 @@
 """MCP server implementation for Mi Fitness."""
 
+import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -17,18 +19,86 @@ from mi_fitness_mcp.auth import (
     mask_account_id,
     sanitize_diagnostic,
 )
-from mi_fitness_mcp.config import load_config
+from mi_fitness_mcp.config import get_config_path, load_config
 from mi_fitness_mcp.models import ConnectionStatus, QueryResponse
 from mi_fitness_mcp.runtime import RuntimeContext, create_runtime
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-SYNC_DATA_TYPES = ["daily_activity", "heart_rate", "body_measurements", "workouts"]
+SYNC_DATA_TYPES = [
+    "daily_activity",
+    "sleep",
+    "workouts",
+    "body_measurements",
+    "heart_rate",
+    "spo2",
+    "stress",
+    "daily_metrics",
+]
+DAILY_METRIC_KEYS = [
+    "resting_heart_rate",
+    "vo2_max",
+    "training_load",
+    "pai",
+    "vitality",
+    "valid_stand",
+    "intensity",
+    "energy",
+    "floors",
+    "body_momentum",
+    "light_sensitivity_value",
+]
 
 app = Server("mi-fitness-mcp")
 
 runtime: RuntimeContext | None = None
+_runtime_managed = False
+_runtime_reload_lock: asyncio.Lock | None = None
+
+
+def _get_reload_lock() -> asyncio.Lock:
+    global _runtime_reload_lock
+    if _runtime_reload_lock is None:
+        _runtime_reload_lock = asyncio.Lock()
+    return _runtime_reload_lock
+
+
+async def _ensure_runtime() -> RuntimeContext | None:
+    """Return active runtime, lazily reloading if configured after server start."""
+    global runtime
+    if not _runtime_managed:
+        return runtime
+    if (
+        runtime is not None
+        and runtime.config.mode == "mi_fitness_cloud"
+        and runtime.adapter is not None
+    ):
+        return runtime
+
+    async with _get_reload_lock():
+        if (
+            runtime is not None
+            and runtime.config.mode == "mi_fitness_cloud"
+            and runtime.adapter is not None
+        ):
+            return runtime
+        if not get_config_path().exists():
+            return runtime
+        disk_config = load_config()
+        if disk_config.mode != "mi_fitness_cloud":
+            return runtime
+        credentials = load_mi_fitness_token()
+        if not (credentials[0] and credentials[1]):
+            return runtime
+        new_runtime = await create_runtime(disk_config, credentials)
+        old_runtime = runtime
+        runtime = new_runtime
+        if old_runtime is not None:
+            await old_runtime.close()
+        if new_runtime.adapter and new_runtime.adapter.is_connected():
+            logger.info("Connected to Mi Fitness cloud API")
+        return runtime
 
 
 class ToolValidationError(ValueError):
@@ -98,13 +168,36 @@ TOOL_REGISTRY: tuple[ToolDefinition, ...] = (
     ToolDefinition(
         tool=Tool(
             name="query_metric_series",
-            description="Query metric series",
+            description="Query metric series across activity, body, sleep, SpO2, stress, and daily metrics",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "metric": {
                         "type": "string",
-                        "enum": ["steps", "distance_m", "active_kcal", "weight_kg"],
+                        "enum": [
+                            "steps",
+                            "distance_m",
+                            "active_kcal",
+                            "floors",
+                            "active_minutes",
+                            "weight_kg",
+                            "sleep_minutes",
+                            "sleep_score",
+                            "sleep_efficiency",
+                            "avg_breath_rate",
+                            "spo2_pct",
+                            "stress_score",
+                            "resting_heart_rate",
+                            "vo2_max",
+                            "training_load",
+                            "pai",
+                            "vitality",
+                            "valid_stand",
+                            "intensity",
+                            "energy",
+                            "body_momentum",
+                            "light_sensitivity_value",
+                        ],
                     },
                     "start_date": {"type": "string"},
                     "end_date": {"type": "string"},
@@ -121,6 +214,23 @@ TOOL_REGISTRY: tuple[ToolDefinition, ...] = (
     ),
     ToolDefinition(
         tool=Tool(
+            name="query_sleep",
+            description="Query sleep sessions, sleep stages, respiratory rate, SpO2, HR, and efficiency",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "start_date": {"type": "string"},
+                    "end_date": {"type": "string"},
+                    "include_segments": {"type": "boolean"},
+                    "include_naps": {"type": "boolean"},
+                },
+                "required": ["start_date", "end_date"],
+            },
+        ),
+        handler=lambda arguments: _handle_query_sleep(arguments),
+    ),
+    ToolDefinition(
+        tool=Tool(
             name="query_heart_rate",
             description="Query heart rate samples",
             inputSchema={
@@ -130,7 +240,7 @@ TOOL_REGISTRY: tuple[ToolDefinition, ...] = (
                     "end_date": {"type": "string"},
                     "sample_type": {
                         "type": "string",
-                        "enum": ["resting", "active", "passive", "workout"],
+                        "enum": ["resting", "active", "passive", "workout", "single", "abnormal"],
                     },
                     "limit": {"type": "integer", "minimum": 0},
                 },
@@ -138,6 +248,67 @@ TOOL_REGISTRY: tuple[ToolDefinition, ...] = (
             },
         ),
         handler=lambda arguments: _handle_query_heart_rate(arguments),
+    ),
+    ToolDefinition(
+        tool=Tool(
+            name="query_spo2",
+            description="Query blood oxygen saturation (SpO2) samples and summary stats",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "start_date": {"type": "string"},
+                    "end_date": {"type": "string"},
+                    "sample_type": {"type": "string", "enum": ["auto", "single", "sleep"]},
+                    "limit": {"type": "integer", "minimum": 0},
+                },
+                "required": ["start_date", "end_date"],
+            },
+        ),
+        handler=lambda arguments: _handle_query_spo2(arguments),
+    ),
+    ToolDefinition(
+        tool=Tool(
+            name="query_stress",
+            description="Query stress measurements and relaxation/load distribution",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "start_date": {"type": "string"},
+                    "end_date": {"type": "string"},
+                    "sample_type": {"type": "string", "enum": ["auto", "single", "high_alert"]},
+                    "limit": {"type": "integer", "minimum": 0},
+                },
+                "required": ["start_date", "end_date"],
+            },
+        ),
+        handler=lambda arguments: _handle_query_stress(arguments),
+    ),
+    ToolDefinition(
+        tool=Tool(
+            name="query_daily_metrics",
+            description="Query daily Band/watch metrics (RHR, VO2 max, training load, PAI, vitality, standing, intensity, energy)",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "start_date": {"type": "string"},
+                    "end_date": {"type": "string"},
+                    "metrics": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": DAILY_METRIC_KEYS},
+                    },
+                },
+                "required": ["start_date", "end_date"],
+            },
+        ),
+        handler=lambda arguments: _handle_query_daily_metrics(arguments),
+    ),
+    ToolDefinition(
+        tool=Tool(
+            name="get_health_highlights",
+            description="Fetch Xiaomi Health precomputed summary highlights and multi-week trends",
+            inputSchema={"type": "object", "properties": {}},
+        ),
+        handler=lambda arguments: _handle_get_health_highlights(),
     ),
     ToolDefinition(
         tool=Tool(
@@ -290,7 +461,7 @@ async def call_tool(name: str, arguments: dict[str, Any]) -> CallToolResult:
 
 
 async def _handle_get_connection_status() -> dict[str, Any]:
-    current_runtime = runtime
+    current_runtime = await _ensure_runtime()
     if not current_runtime or current_runtime.config.mode == "not_configured":
         return ConnectionStatus(
             mode="not_configured", connected=False, message="Server not configured."
@@ -300,10 +471,19 @@ async def _handle_get_connection_status() -> dict[str, Any]:
     connected = current_adapter is not None and current_adapter.is_connected()
     last_sync = None
     available_types = []
-    user_id = current_adapter.get_user_id() if current_adapter else "unknown"
-    for data_type in ["daily_activity", "heart_rate", "body_measurements", "workouts"]:
+    cached_user_id = (
+        getattr(current_runtime.query_service, "user_id", None)
+        if current_runtime.config.mode == "mi_fitness_cloud"
+        else None
+    )
+    resolved_user_id = (
+        (current_adapter.get_user_id() if current_adapter else None)
+        or (None if cached_user_id == "unknown" else cached_user_id)
+    )
+    user_id = resolved_user_id or "unknown"
+    for data_type in SYNC_DATA_TYPES:
         state = cast(Any, current_runtime.db).get_sync_state(
-            data_type, "mi_fitness", user_id or "unknown"
+            data_type, "mi_fitness", user_id
         )
         if state and state.get("last_sync_at"):
             available_types.append(data_type)
@@ -315,14 +495,12 @@ async def _handle_get_connection_status() -> dict[str, Any]:
         connected=connected,
         last_sync_at=last_sync,
         available_data_types=available_types,
-        account_id_masked=mask_account_id(
-            current_adapter.get_user_id() if current_adapter else None
-        ),
+        account_id_masked=mask_account_id(resolved_user_id),
     ).model_dump()
 
 
 async def _handle_sync_data(arguments: dict[str, Any]) -> dict[str, Any]:
-    current_runtime = runtime
+    current_runtime = await _ensure_runtime()
     if not current_runtime or not current_runtime.sync_service:
         return {"status": "error", "error": "Sync service not initialized"}
     sync_service = current_runtime.sync_service
@@ -378,10 +556,23 @@ async def _handle_sync_data(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _handle_get_profile() -> dict[str, Any]:
-    current_runtime = runtime
+    current_runtime = await _ensure_runtime()
     current_adapter = current_runtime.adapter if current_runtime else None
     if not current_runtime or not current_adapter or not current_adapter.is_connected():
         return {"status": "error", "error": "Not connected to data source"}
+    user_id = current_adapter.get_user_id() or "unknown"
+    devices: list[dict[str, Any]] = []
+    get_devices = getattr(current_adapter, "get_devices", None)
+    if callable(get_devices):
+        try:
+            fetched_devices = await get_devices()
+            for dev in fetched_devices or []:
+                current_runtime.db.upsert_device(dev, user_id=user_id, provider="mi_fitness")
+        except Exception as exc:
+            logger.debug("Optional live device lookup failed: %s", type(exc).__name__)
+    query_devices = getattr(current_runtime.query_service, "get_devices", None)
+    if callable(query_devices):
+        devices = query_devices()
     return QueryResponse(
         status="ok",
         source=(
@@ -393,16 +584,23 @@ async def _handle_get_profile() -> dict[str, Any]:
             "profile": {
                 "user_id": mask_account_id(current_adapter.get_user_id()) or "unknown",
                 "timezone": current_runtime.config.timezone,
-                "devices": [],
+                "devices": devices,
             }
         },
     ).model_dump()
 
 
+async def _require_query_service() -> tuple[Any | None, dict[str, Any] | None]:
+    current_runtime = await _ensure_runtime()
+    if not current_runtime:
+        return None, {"status": "error", "error": "Query service not initialized"}
+    return current_runtime.query_service, None
+
+
 async def _handle_get_daily_summary(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
     start_date = arguments.get("date") or arguments.get("start_date")
     end_date = arguments.get("date") or arguments.get("end_date")
     if not start_date or not end_date:
@@ -413,9 +611,9 @@ async def _handle_get_daily_summary(arguments: dict[str, Any]) -> dict[str, Any]
 
 
 async def _handle_query_metric_series(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
     _validate_date_range(arguments["start_date"], arguments["end_date"])
     series = query_service.get_metric_series(
         metric=arguments["metric"],
@@ -429,14 +627,32 @@ async def _handle_query_metric_series(arguments: dict[str, Any]) -> dict[str, An
     ).model_dump()
 
 
-async def _handle_query_heart_rate(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
-    _validate_date_range(arguments["start_date"], arguments["end_date"])
-    limit = arguments.get("limit")
+def _validate_limit(limit: Any) -> int | None:
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
         raise ToolValidationError("limit must be a non-negative integer")
+    return limit
+
+
+async def _handle_query_sleep(arguments: dict[str, Any]) -> dict[str, Any]:
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
+    _validate_date_range(arguments["start_date"], arguments["end_date"])
+    data = query_service.summarize_sleep(
+        start_date=arguments["start_date"],
+        end_date=arguments["end_date"],
+        include_segments=bool(arguments.get("include_segments", False)),
+        include_naps=bool(arguments.get("include_naps", True)),
+    )
+    return QueryResponse(status="ok", source="cache", data=data).model_dump()
+
+
+async def _handle_query_heart_rate(arguments: dict[str, Any]) -> dict[str, Any]:
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
+    _validate_date_range(arguments["start_date"], arguments["end_date"])
+    limit = _validate_limit(arguments.get("limit"))
     samples = query_service.get_heart_rate_samples(
         start_date=arguments["start_date"],
         end_date=arguments["end_date"],
@@ -448,10 +664,69 @@ async def _handle_query_heart_rate(arguments: dict[str, Any]) -> dict[str, Any]:
     ).model_dump()
 
 
+async def _handle_query_spo2(arguments: dict[str, Any]) -> dict[str, Any]:
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
+    _validate_date_range(arguments["start_date"], arguments["end_date"])
+    limit = _validate_limit(arguments.get("limit"))
+    data = query_service.get_spo2_samples(
+        start_date=arguments["start_date"],
+        end_date=arguments["end_date"],
+        sample_type=arguments.get("sample_type"),
+        limit=limit,
+    )
+    return QueryResponse(status="ok", source="cache", data=data).model_dump()
+
+
+async def _handle_query_stress(arguments: dict[str, Any]) -> dict[str, Any]:
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
+    _validate_date_range(arguments["start_date"], arguments["end_date"])
+    limit = _validate_limit(arguments.get("limit"))
+    data = query_service.get_stress_samples(
+        start_date=arguments["start_date"],
+        end_date=arguments["end_date"],
+        sample_type=arguments.get("sample_type"),
+        limit=limit,
+    )
+    return QueryResponse(status="ok", source="cache", data=data).model_dump()
+
+
+async def _handle_query_daily_metrics(arguments: dict[str, Any]) -> dict[str, Any]:
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
+    _validate_date_range(arguments["start_date"], arguments["end_date"])
+    records = query_service.get_daily_metrics(
+        start_date=arguments["start_date"],
+        end_date=arguments["end_date"],
+        metrics=arguments.get("metrics"),
+    )
+    return QueryResponse(
+        status="ok", source="cache", data={"metrics": records, "count": len(records)}
+    ).model_dump()
+
+
+async def _handle_get_health_highlights() -> dict[str, Any]:
+    current_runtime = await _ensure_runtime()
+    current_adapter = current_runtime.adapter if current_runtime else None
+    if not current_runtime or not current_adapter or not current_adapter.is_connected():
+        return {"status": "error", "error": "Not connected to data source"}
+    get_summary = getattr(current_adapter, "get_picked_summary", None)
+    if not callable(get_summary):
+        return {"status": "error", "error": "Health highlights not supported by adapter"}
+    summary = await get_summary()
+    return QueryResponse(
+        status="ok", source="mi_fitness_cloud", data={"highlights": summary}
+    ).model_dump()
+
+
 async def _handle_query_body_measurements(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
     _validate_date_range(arguments["start_date"], arguments["end_date"])
     measurements = query_service.get_body_measurements(
         start_date=arguments["start_date"],
@@ -466,9 +741,9 @@ async def _handle_query_body_measurements(arguments: dict[str, Any]) -> dict[str
 
 
 async def _handle_query_workouts(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
     _validate_date_range(arguments["start_date"], arguments["end_date"])
     workouts = query_service.get_workouts(
         start_date=arguments["start_date"],
@@ -483,9 +758,9 @@ async def _handle_query_workouts(arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _handle_summarize_workouts(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
     _validate_date_range(arguments["start_date"], arguments["end_date"])
     data = query_service.summarize_workouts(
         arguments["start_date"], arguments["end_date"], arguments.get("group_by", "activity_type")
@@ -494,9 +769,9 @@ async def _handle_summarize_workouts(arguments: dict[str, Any]) -> dict[str, Any
 
 
 async def _handle_get_workout_records(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
     _validate_date_range(arguments["start_date"], arguments["end_date"])
     data = query_service.get_workout_records(
         arguments["start_date"], arguments["end_date"], arguments.get("activity_type")
@@ -505,9 +780,9 @@ async def _handle_get_workout_records(arguments: dict[str, Any]) -> dict[str, An
 
 
 async def _handle_compare_workout_periods(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
     _validate_date_range(arguments["first_start_date"], arguments["first_end_date"])
     _validate_date_range(arguments["second_start_date"], arguments["second_end_date"])
     data = query_service.compare_workout_periods(
@@ -520,9 +795,9 @@ async def _handle_compare_workout_periods(arguments: dict[str, Any]) -> dict[str
 
 
 async def _handle_get_data_coverage(arguments: dict[str, Any]) -> dict[str, Any]:
-    if not runtime:
-        return {"status": "error", "error": "Query service not initialized"}
-    query_service = runtime.query_service
+    query_service, error = await _require_query_service()
+    if error is not None or query_service is None:
+        return error or {"status": "error", "error": "Query service not initialized"}
     coverage = query_service.get_data_coverage(arguments.get("data_types"))
     return QueryResponse(status="ok", source="cache", data={"coverage": coverage}).model_dump()
 
@@ -547,18 +822,55 @@ def _validate_date_range(start_date: str | None, end_date: str | None) -> None:
         raise ToolValidationError("start_date must not be after end_date")
 
 
-async def main():
-    global runtime
+@asynccontextmanager
+async def _managed_runtime() -> AsyncIterator[RuntimeContext]:
+    """Create and tear down the server RuntimeContext across stdio or HTTP lifetimes."""
+    global runtime, _runtime_managed
     current_runtime = await create_runtime(load_config(), load_mi_fitness_token())
     runtime = current_runtime
+    _runtime_managed = True
     try:
         if current_runtime.adapter and current_runtime.adapter.is_connected():
             logger.info("Connected to Mi Fitness cloud API")
         elif current_runtime.adapter:
             logger.warning("Failed to connect to Mi Fitness cloud API")
-        async with stdio_server() as (read_stream, write_stream):
-            await app.run(read_stream, write_stream, app.create_initialization_options())
+        yield current_runtime
     finally:
-        await current_runtime.close()
-        if runtime is current_runtime:
-            runtime = None
+        _runtime_managed = False
+        active = runtime
+        runtime = None
+        if active is not None:
+            await active.close()
+
+
+async def main() -> None:
+    """Run Mi Fitness MCP server over stdio."""
+    async with _managed_runtime(), stdio_server() as (read_stream, write_stream):
+        await app.run(read_stream, write_stream, app.create_initialization_options())
+
+
+async def main_http(
+    *,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    auth_token: str | None = None,
+    json_response: bool = False,
+    stateless: bool = False,
+) -> None:
+    """Run Mi Fitness MCP server over HTTP (Streamable HTTP + Legacy SSE)."""
+    try:
+        from mi_fitness_mcp.http_app import serve_http
+    except ImportError as exc:
+        raise RuntimeError(
+            "HTTP transport requires starlette and uvicorn (included with mcp>=1.10.0)."
+        ) from exc
+
+    await serve_http(
+        app,
+        host=host,
+        port=port,
+        auth_token=auth_token,
+        json_response=json_response,
+        stateless=stateless,
+        runtime_lifespan=_managed_runtime,
+    )

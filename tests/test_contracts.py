@@ -27,12 +27,19 @@ async def test_list_tools_schema_matches_snapshot():
 
 
 @pytest.mark.asyncio
-async def test_sleep_tools_are_not_advertised_without_verified_endpoint():
+async def test_verified_extended_tools_are_advertised():
     handler = cast(Callable[[], Awaitable[list[Any]]], list_tools)
     tools = await handler()
+    tool_names = {tool.name for tool in tools}
 
-    assert all("sleep" not in tool.name for tool in tools)
-    assert all("sleep" not in tool.description.lower() for tool in tools)
+    for expected_tool in (
+        "query_sleep",
+        "query_spo2",
+        "query_stress",
+        "query_daily_metrics",
+        "get_health_highlights",
+    ):
+        assert expected_tool in tool_names
 
 
 @pytest.mark.asyncio
@@ -46,10 +53,12 @@ async def test_tool_registry_is_the_single_source_for_specs_and_handlers():
     assert all(callable(definition.handler) for definition in registry)
 
 
-def test_sleep_is_not_advertised_as_an_available_cloud_data_type():
+def test_extended_cloud_data_types_are_advertised():
     adapter = MiFitnessCloudAdapter()
+    available = set(adapter.get_available_data_types())
 
-    assert "sleep" not in adapter.get_available_data_types()
+    for data_type in ("sleep", "spo2", "stress", "daily_metrics"):
+        assert data_type in available
 
 
 def test_query_response_preserves_ok_and_error_statuses():
